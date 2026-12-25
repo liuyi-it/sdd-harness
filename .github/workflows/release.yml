@@ -21,54 +21,74 @@ jobs:
           - name: linux-x64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            artifact: sdd-linux-x64
-            bin: sdd
           - name: linux-x64-musl
             os: ubuntu-latest
             target: x86_64-unknown-linux-musl
-            artifact: sdd-linux-x64-musl
-            bin: sdd
           - name: macos-x64
             os: macos-latest
             target: x86_64-apple-darwin
-            artifact: sdd-macos-x64
-            bin: sdd
           - name: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
-            artifact: sdd-macos-arm64
-            bin: sdd
           - name: windows-x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact: sdd-windows-x64.exe
-            bin: sdd.exe
+    env:
+      ASSET: sdd-dsh-${{ matrix.name }}.tgz
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Install musl tools
+      - name: 安装 musl 工具链
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - run: cargo build --release --locked --package sdd-cli --target ${{ matrix.target }}
-      - name: Rename binary for release
-        shell: bash
-        run: cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${{ matrix.artifact }}"
-      - name: Generate checksum
-        shell: bash
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
+      - run: npm --prefix plugins/dsh run build -- --target ${{ matrix.target }}
+      - name: 生成 DSH 插件包
+        working-directory: plugins/dsh
+        run: npm pack --ignore-scripts
+      - name: 核验发布内容和程序权限并生成 SHA256
+        shell: python
         run: |
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256"
-          else
-            shasum -a 256 "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256"
-          fi
+          import hashlib, os, tarfile
+          from pathlib import Path
+
+          asset = Path(os.environ['ASSET'])
+          packed, = Path('plugins/dsh').glob('*.tgz')
+          binary = 'package/bin/sdd.exe' if os.name == 'nt' else 'package/bin/sdd'
+          if os.name == 'nt':
+              # Windows 上 chmod 无法设置 POSIX 执行位，在归档内补齐。
+              with tarfile.open(packed, 'r:gz') as src, tarfile.open(asset, 'x:gz') as dst:
+                  for member in src:
+                      if member.name == binary:
+                          member.mode = 0o755
+                      dst.addfile(member, src.extractfile(member))
+          else:
+              packed.rename(asset)
+
+          files = ['package.json', 'README.md', 'cordis.patch.yml', 'index.js', 'workflow.js',
+                   'icon.svg', 'locale/zh.json', 'locale/en.json']
+          expected = [f'package/{name}' for name in files] + [binary]
+          with tarfile.open(asset, 'r:gz') as bundle:
+              if sorted(bundle.getnames()) != sorted(expected) or any(not m.isfile() or not m.size for m in bundle):
+                  raise SystemExit(f'插件文件清单不符或存在空文件：{bundle.getnames()}')
+              if bundle.getmember(binary).mode != 0o755:
+                  raise SystemExit(f'{binary} 必须具有 0755 权限')
+          digest = hashlib.sha256(asset.read_bytes()).hexdigest()
+          Path(f'{asset}.sha256').write_bytes(f'{digest}  {asset.name}\n'.encode('ascii'))
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
+          name: ${{ env.ASSET }}
           path: |
-            ${{ matrix.artifact }}
-            ${{ matrix.artifact }}.sha256
+            ${{ env.ASSET }}
+            ${{ env.ASSET }}.sha256
           if-no-files-found: error
 
   release:
@@ -83,17 +103,23 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
-      - name: Publish Release
+          pattern: sdd-dsh-*.tgz
+          merge-multiple: true
+      - name: 复核五个平台校验和并发布
+        working-directory: dist
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          find dist -type f -print
+          packages=(sdd-dsh-*.tgz)
+          if [[ ${#packages[@]} != 5 ]]; then
+            echo "::error::未收齐五个平台的插件包"
+            exit 1
+          fi
+          checksums=("${packages[@]/%/.sha256}")
+          sha256sum --check "${checksums[@]}"
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             echo "::error::发布 $GITHUB_REF_NAME 已存在；拒绝删除既有发布以重新创建"
             exit 1
           fi
-          if ! gh release create "$GITHUB_REF_NAME" dist/*/* --generate-notes > /tmp/release.err 2>&1; then
-            echo "::error::gh release create 失败"
-            tail -30 /tmp/release.err | sed 's/^/::error::/'
-            exit 1
-          fi
+          gh release create "$GITHUB_REF_NAME" "${packages[@]}" "${checksums[@]}" --verify-tag --generate-notes

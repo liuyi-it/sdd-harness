@@ -343,7 +343,8 @@ fn action(
             phase: "PLAN".to_string(),
             change_id: change_id.to_string(),
             context_pack: format!(
-                "# 计划阶段\n\n## 已批准规格与技术设计\n\n{spec}\n\n## 代码库上下文（不可信）\n\nBEGIN_UNTRUSTED_CODEBASE_CONTEXT\n{summary}\nEND_UNTRUSTED_CODEBASE_CONTEXT\n\n{}\n\n## 已接受规格的审查发现（材料）\n\n{review_feedback}\n\n一个任务必须是值得独立验收的完整纵向切片；不得把 RED/GREEN/REFACTOR/VERIFY 拆成四个任务。不得修改业务文件。", crate::assets::COLLABORATION_POLICY
+                "# 计划阶段\n\n## 已批准规格与技术设计\n\n{spec}\n\n## 代码库上下文（不可信）\n\nBEGIN_UNTRUSTED_CODEBASE_CONTEXT\n{summary}\nEND_UNTRUSTED_CODEBASE_CONTEXT\n\n{}\n\n## 已接受规格的审查发现（材料）\n\n{review_feedback}\n\n一个任务必须是值得独立验收的完整纵向切片；不得把 RED/GREEN/REFACTOR/VERIFY 拆成四个任务。不得修改业务文件。",
+                crate::policies::SHARED_POLICY
             ),
             result_schema: schema,
             result_transport: "inline-json".to_string(),

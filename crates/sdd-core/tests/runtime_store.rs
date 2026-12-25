@@ -40,13 +40,28 @@ fn repeated_transactions_keep_two_files_and_embed_the_checksum() {
 
     assert_eq!(entries(dir.path()), ["lock", "runtime.json"]);
     let mut value = stored_value(dir.path());
-    assert_eq!(value["schemaVersion"], 9);
+    assert_eq!(value["schemaVersion"], 10);
+    assert_eq!(value["config"]["schemaVersion"], 5);
     let expected = value.as_object_mut().unwrap().remove("checksum").unwrap();
     assert_eq!(
         expected,
         checksum::compute(&serde_json::to_vec(&value).unwrap())
     );
     assert_eq!(store.read().unwrap().config["audit"]["maxFiles"], 201);
+}
+
+#[test]
+fn obsolete_host_setting_is_rejected_without_changing_the_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RuntimeStore::new(dir.path());
+    store.update(|_| {}).unwrap();
+    let path = dir.path().join(".sdd/runtime.json");
+    let before = fs::read(&path).unwrap();
+    let error = store
+        .update(|document| document.config["hostAdapter"] = json!("dsh"))
+        .unwrap_err();
+    assert_eq!(error.code, "E_STATE_CORRUPTED");
+    assert_eq!(fs::read(path).unwrap(), before);
 }
 
 #[test]

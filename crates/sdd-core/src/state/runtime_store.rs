@@ -14,8 +14,8 @@ use crate::error::SddError;
 use crate::state::state_store::{validate_run_id, ChangeWorkflow, WorkflowState};
 
 pub const RUNTIME_FILE: &str = "runtime.json";
-pub const RUNTIME_SCHEMA_VERSION: u32 = 9;
-const CONFIG_SCHEMA_VERSION: u32 = 4;
+pub const RUNTIME_SCHEMA_VERSION: u32 = 10;
+const CONFIG_SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -37,7 +37,6 @@ impl Default for RuntimeDocument {
             state: WorkflowState::not_initialized(),
             config: json!({
                 "schemaVersion": CONFIG_SCHEMA_VERSION,
-                "hostAdapter": "codex",
                 "workflow": {
                     "gitIsolation": false
                 },
@@ -94,7 +93,7 @@ impl RuntimeStore {
             return Err(SddError::new(
                 "E_STATE_VERSION_UNSUPPORTED",
                 &format!(
-                    "当前 .sdd 使用 runtime schemaVersion {found_version}，sdd 仅支持版本 {RUNTIME_SCHEMA_VERSION}；请先备份并删除旧 .sdd，再重新执行 sdd init"
+                    "项目进度版本为 {found_version}，当前 DSH 插件仅支持版本 {RUNTIME_SCHEMA_VERSION}。未迁移或覆盖原进度；请保留原目录，在不含 .sdd 的独立工作副本中开始新需求。"
                 ),
             ));
         }

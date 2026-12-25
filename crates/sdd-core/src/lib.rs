@@ -1,9 +1,7 @@
 //! sdd-core：SDD 状态机与质量门禁执行层。
 //!
-//! Core 是整个工作流的统一调度入口，所有平台适配器最终都只通过这里
-//! 推进状态机、写入制品和返回结果。
+//! DSH 插件通过随包程序调用这里，推进状态机、写入制品和返回结果。
 
-mod assets;
 pub mod commands;
 pub mod contracts;
 pub mod engines;

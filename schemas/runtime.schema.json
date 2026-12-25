@@ -16,7 +16,7 @@
     "schemaVersion": {
       "type": "integer",
       "enum": [
-        9
+        10
       ]
     },
     "checksum": {

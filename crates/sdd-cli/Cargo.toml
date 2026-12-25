@@ -3,7 +3,8 @@ name = "sdd-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "sdd 命令入口（CLI-first 的规格驱动开发支架）"
+publish = false
+description = "DSH 规格驱动开发插件的随包程序"
 
 [[bin]]
 name = "sdd"

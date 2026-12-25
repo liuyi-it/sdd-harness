@@ -1,7 +1,8 @@
 //! 验证规格规则的真实 CLI 下发和修订持久化，不模拟模型理解或用户确认。
 
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde_json::{json, Value};
 
@@ -23,6 +24,84 @@ fn run(root: &Path, args: &[&str]) -> Value {
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn submit_stdin(root: &Path, args: &[&str], bytes: &[u8]) -> Value {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sdd"))
+        .current_dir(root)
+        .args(args)
+        .args(["--result-json", "-", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    let output = child.wait_with_output().unwrap();
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["exitCode"], output.status.code().unwrap());
+    assert_eq!(result["ok"], output.status.success());
+    result
+}
+
+#[test]
+fn all_result_commands_reject_empty_stdin_before_accessing_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["spec"][..],
+        &["change"],
+        &["plan"],
+        &["build", "complete", "--task", "TASK-001"],
+        &["verify"],
+    ] {
+        let rejected = submit_stdin(dir.path(), args, b"");
+        assert_eq!(
+            rejected["error"]["code"], "E_INVALID_PHASE_COMMAND",
+            "{args:?}"
+        );
+        assert!(rejected["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("标准输入"));
+    }
+    assert!(!dir.path().join(".sdd").exists());
+}
+
+#[test]
+fn stdin_rejects_invalid_results_without_advancing_and_accepts_exactly_four_mib() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    run(root, &["init"]);
+    let first = run(root, &["spec", "满 100 元免运费，拒绝负数"]);
+    // 超出上限一个字节的合法 JSON 不能被截断后当作合法结果接受。
+    let mut bytes = SPEC.as_bytes().to_vec();
+    bytes.resize(4 * 1024 * 1024 + 1, b' ');
+    for (input, reason) in [
+        (&b" \n\t"[..], "标准输入"),
+        (b"\xff", "UTF-8"),
+        (b"{", "JSON"),
+        (bytes.as_slice(), "4194304"),
+    ] {
+        let rejected = submit_stdin(root, &["spec"], input);
+        assert_eq!(rejected["error"]["code"], "E_INVALID_PHASE_COMMAND");
+        assert!(
+            rejected["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(reason),
+            "{rejected}"
+        );
+    }
+    assert_eq!(
+        run(root, &["spec"])["actionRequired"],
+        first["actionRequired"]
+    );
+    bytes.pop();
+    let accepted = submit_stdin(root, &["spec"], &bytes);
+    assert_eq!(accepted["state"], "SPEC_WAITING_REVIEW");
+    assert_eq!(
+        approve_review(root, "spec", &accepted)["state"],
+        "SPEC_READY"
+    );
 }
 
 fn assert_policy(action: &Value) {
@@ -53,45 +132,42 @@ fn approve_review(root: &Path, command: &str, action: &Value) -> Value {
         "findings": [],
         "rechecks": []
     });
-    let review_json = review.to_string();
-    run(root, &[command, "--result-json", &review_json])
+    submit_stdin(root, &[command], review.to_string().as_bytes())
 }
 
 #[test]
-fn both_hosts_receive_policy_on_start_resume_and_revision() {
-    for host in ["codex", "omp"] {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        run(root, &["init", "--host-adapter", host]);
-        let first = run(
-            root,
-            &["spec", "满 100 元免运费，拒绝负数", "--change", "shipping"],
-        );
-        assert_policy(&first["actionRequired"]);
-        assert!(!root.join(".sdd/changes/shipping/spec.md").exists());
-        assert_eq!(
-            run(root, &["spec"])["actionRequired"],
-            first["actionRequired"]
-        );
+fn specification_includes_policy_on_start_resume_and_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    run(root, &["init"]);
+    let first = run(
+        root,
+        &["spec", "满 100 元免运费，拒绝负数", "--change", "shipping"],
+    );
+    assert_policy(&first["actionRequired"]);
+    assert!(!root.join(".sdd/changes/shipping/spec.md").exists());
+    assert_eq!(
+        run(root, &["spec"])["actionRequired"],
+        first["actionRequired"]
+    );
 
-        assert_eq!(approve_spec(root, "spec", SPEC)["state"], "SPEC_READY");
-        run(root, &["plan"]);
-        let revised = run(root, &["change", "门槛改为 200 元，负数仍拒绝"]);
-        let action = &revised["actionRequired"];
-        assert_policy(action);
-        let context = action["contextPack"].as_str().unwrap();
-        assert!(context.contains("门槛改为 200 元，负数仍拒绝"));
-        // 对完整原规格做比较，避免仅保留摘要而漏掉依据、场景或设计。
-        let previous: Value = serde_json::from_str(SPEC).unwrap();
-        // 持久化记录包含派生字段；从上下文中读取该记录并核对全部输入字段。
-        let start = context.find("\n{\n").unwrap() + 1;
-        let mut stream = serde_json::Deserializer::from_str(&context[start..]).into_iter::<Value>();
-        let record = stream.next().unwrap().unwrap();
-        for (key, value) in previous.as_object().unwrap() {
-            assert_eq!(&record[key], value, "缺少旧规格字段 {key}");
-        }
-        assert_eq!(run(root, &["change"])["actionRequired"], *action);
+    assert_eq!(approve_spec(root, "spec", SPEC)["state"], "SPEC_READY");
+    run(root, &["plan"]);
+    let revised = run(root, &["change", "门槛改为 200 元，负数仍拒绝"]);
+    let action = &revised["actionRequired"];
+    assert_policy(action);
+    let context = action["contextPack"].as_str().unwrap();
+    assert!(context.contains("门槛改为 200 元，负数仍拒绝"));
+    // 对完整原规格做比较，避免仅保留摘要而漏掉依据、场景或设计。
+    let previous: Value = serde_json::from_str(SPEC).unwrap();
+    // 持久化记录包含派生字段；从上下文中读取该记录并核对全部输入字段。
+    let start = context.find("\n{\n").unwrap() + 1;
+    let mut stream = serde_json::Deserializer::from_str(&context[start..]).into_iter::<Value>();
+    let record = stream.next().unwrap().unwrap();
+    for (key, value) in previous.as_object().unwrap() {
+        assert_eq!(&record[key], value, "缺少旧规格字段 {key}");
     }
+    assert_eq!(run(root, &["change"])["actionRequired"], *action);
 }
 
 #[test]
@@ -100,19 +176,13 @@ fn explicit_target_keeps_spec_out_of_the_session_directory() {
     let target = tempfile::tempdir().unwrap();
     let existing = session.path().join("notes.md");
     std::fs::write(&existing, "用户已有材料").unwrap();
-    let session_entries = || {
-        std::fs::read_dir(session.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect::<Vec<_>>()
-    };
-    let before = session_entries();
 
-    // 宿主显式传入目标 cwd；结果在内存中回传，不创建工作草稿。
-    run(target.path(), &["init"]);
+    // 从会话目录显式指定目标项目，在目标项目中回传结果，不创建工作草稿。
+    let cwd = target.path().to_str().unwrap();
+    run(session.path(), &["--cwd", cwd, "init"]);
     let action = run(
-        target.path(),
-        &["spec", "实现运费计算", "--change", "shipping"],
+        session.path(),
+        &["--cwd", cwd, "spec", "实现运费计算", "--change", "shipping"],
     );
     assert_policy(&action["actionRequired"]);
     assert_eq!(
@@ -124,7 +194,7 @@ fn explicit_target_keeps_spec_out_of_the_session_directory() {
         .path()
         .join(".sdd/changes/shipping/spec.md")
         .is_file());
-    assert_eq!(session_entries(), before);
+    assert_eq!(std::fs::read_dir(session.path()).unwrap().count(), 1);
     assert_eq!(std::fs::read_to_string(existing).unwrap(), "用户已有材料");
     for root in [session.path(), target.path()] {
         for directory in ["work", "outputs"] {
@@ -156,8 +226,7 @@ fn revised_result_replaces_requirements_scenarios_and_design_together() {
         json!("依据本轮用户明确修订；保留其他已确认行为");
     revised["model"]["technicalDesign"]["interfaces"] =
         json!(["shipping_fee 接受整数元金额，满 200 元返回 0，否则返回 10；负数抛出 ValueError。"]);
-    let revised_json = revised.to_string();
-    let revised_action = run(root, &["change", "--result-json", &revised_json]);
+    let revised_action = submit_stdin(root, &["change"], revised.to_string().as_bytes());
     assert_eq!(revised_action["state"], "SPEC_WAITING_REVIEW");
     assert_eq!(
         approve_review(root, "change", &revised_action)["state"],

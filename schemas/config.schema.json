@@ -3,15 +3,11 @@
   "$id": "https://sdd-harness.dev/schemas/config.schema.json",
   "title": "SDD 当前运行配置",
   "type": "object",
-  "required": ["schemaVersion", "hostAdapter", "workflow", "contextPack", "audit"],
+  "required": ["schemaVersion", "workflow", "contextPack", "audit"],
   "properties": {
     "schemaVersion": {
       "type": "integer",
-      "enum": [4]
-    },
-    "hostAdapter": {
-      "type": "string",
-      "enum": ["codex", "omp"]
+      "enum": [5]
     },
     "workflow": {
       "type": "object",

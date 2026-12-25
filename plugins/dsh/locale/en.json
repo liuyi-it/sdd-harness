@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "SDD spec-driven development",
+    "description": "In a local project with the Minimal preset, describe a change or ask to resume one. The bundled sdd guides planning, implementation, verification and archiving from a spec. Starting a change saves project state. Disabling the plugin keeps that progress."
+  }
+}

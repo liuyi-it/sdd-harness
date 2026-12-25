@@ -6,7 +6,9 @@ use std::fs;
 use serde_json::{json, Value};
 
 use crate::commands::plan::plan_tasks;
-use crate::contracts::{AgentActionRequired, CliWarning, CommandResult, VerificationCommand};
+use crate::contracts::{
+    AgentActionRequired, CliWarning, CommandResult, VerificationCommand, MAX_RESULT_JSON_BYTES,
+};
 use crate::error::SddError;
 use crate::git::inspector::RepoEntryContent;
 use crate::git::GitInspector;
@@ -17,8 +19,6 @@ use crate::security::task_scope::validate_file_change;
 use crate::state::artifact_store::ArtifactRecord;
 use crate::state::file_lock::lock_initialized_sdd;
 use crate::state::state_store::{apply_workflow_update, ChangeWorkflow, TASK_STATUS_DONE};
-
-const MAX_RESULT_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn run_verify(cwd: &str, args: Option<&Value>) -> Result<CommandResult, SddError> {
     super::validate_args(args, &["timeout", "changeId", "continue", "resultJson"])?;
@@ -307,8 +307,8 @@ fn fix_action(
             change_id: change_id.to_string(),
             user_authorized: workflow.pending_agent_action.as_ref().and_then(|value| value["userAuthorized"].as_bool()).expect("修复行动已校验授权标记"),
             context_pack: format!(
-                "{}\n\n# 质量修复\n\n## 质量报告\n\n{}\n\n## 已批准文档\n\n{docs}\n\n只修复报告中的阻断问题，不扩大需求范围；完成后执行全部 verification 并回传 inline JSON。",
-                crate::assets::COLLABORATION_POLICY,
+                "{}\n\n# 质量修复\n\n## 质量报告\n\n{}\n\n## 已批准文档\n\n{docs}\n\n只修复报告中的阻断问题，不扩大需求范围；完成后执行全部 verification 并用 submit 回传结果。",
+                crate::policies::SHARED_POLICY,
                 serde_json::to_string_pretty(&report).expect("质量报告必须可序列化")
             ),
             allowed_files: allowed_files(runtime, change_id)?,

@@ -442,6 +442,7 @@ fn terminal_shows_selectable_changes_and_keeps_agent_context_in_json() {
     assert!(first.status.success());
     let text = combined(&first);
     assert!(text.contains("等待 Agent 完成规格与技术设计"));
+    assert!(text.contains("DSH 极简模式"));
     assert!(text.contains("终端命令不会自行启动 AI"));
     assert!(!text.contains("BEGIN_UNTRUSTED"));
     assert!(!text.contains("Context Pack"));
@@ -511,7 +512,8 @@ fn structure_choice_reaches_the_agent_and_help_explains_first_use() {
     let root = dir.path();
     let help = combined(&cli(root, &["--help"]));
     assert!(help.contains("快速开始"));
-    assert!(help.contains("sdd init"));
+    assert!(help.contains("插件自动运行 sdd init"));
+    assert!(help.contains("只查看进度不会初始化项目"));
     assert!(help.contains("CLI 不会自行启动 AI"));
     run(root, &["init", "--structurePolicy", "user-defined"]);
     let action = run(root, &["spec", "实现订单导出", "--change", "export"]);

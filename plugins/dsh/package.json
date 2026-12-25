@@ -1,0 +1,21 @@
+{
+  "name": "@sdd-harness/dsh",
+  "version": "0.8.0",
+  "description": "极简模式下按规格推进需求、计划、实施、验证和归档。",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": { "dsh": "^0.4.0-alpha.1" },
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.js", "workflow.js", "bin", "cordis.patch.yml", "locale/*.json", "icon.svg"],
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "scripts": {
+    "build": "node build.js",
+    "test": "node --test test/*.test.js"
+  }
+}

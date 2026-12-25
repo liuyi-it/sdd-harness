@@ -1,136 +1,80 @@
-# CLI 命令参考
+# 随包程序协议（插件开发者）
 
-## 全局参数
+用户只需在 DSH 极简模式下使用[插件](../plugins/dsh/README.md)。本页说明[工作流桥接](../plugins/dsh/workflow.js)如何调用同包的 Rust 程序，供开发和排障使用。程序负责确定性流程，不会启动模型、生成业务方案或代跑测试。
 
-| 参数 | 说明 |
-| --- | --- |
-| `--json` | 输出稳定 JSON，供宿主 Agent 使用 |
-| `--cwd <path>` | 指定项目根目录 |
-| `--change <id>` | 指定目标 change；多个活动任务时必填 |
-| `--timeout <seconds>` | 锁等待或外部命令超时 |
+## 隔离复现一次中断恢复
 
-全局参数可放在子命令前后。未知参数会被 CLI 或 Core 拒绝。
-
-CLI 不自行启动模型。普通文本面向用户显示中文阶段和操作提示，`--json` 返回宿主完成工作所需的完整协议。调用成功且返回 Agent 行动表示正在等待宿主处理，不能据此宣布业务实现完成。
-
-## `sdd init`
-
-初始化 Runtime、宿主资产和代码库索引。终端默认 Codex；OMP 宿主内部调用 `--host-adapter omp`。用户无需交互选择宿主。
-
-全新与重复初始化只在 `.sdd/` 中持久化 `runtime.json`、`lock`。状态内嵌校验并原子提交，不生成自动备份、独立 `.sha256` 或锁诊断文件；损坏时停止而不回退。旧状态格式不自动迁移或清理，需用户决定如何处理。
-
-空项目可以直接继续描述需求，目录结构在规格阶段确定，无需先填写配置。可选 `--structurePolicy user-defined` 将“使用用户指定结构”的约束传入规格行动；`free-design` 则允许 Agent 按需求设计结构，并优先遵循已有代码约定。
+在源码仓库根目录用 Bash 执行。构建本机插件后，在独立临时 Git 项目下查询、初始化、创建需求，并恢复同一规格行动。不会在源码仓库创建业务状态。
 
 ```bash
-sdd init
-sdd init --structurePolicy free-design
+(
+  set -eu
+  npm --prefix plugins/dsh run build
+  SDD="$PWD/plugins/dsh/bin/sdd"
+  demo="$(mktemp -d)"
+  printf '演示项目：%s\n' "$demo"
+  git init -q "$demo"
+  git -C "$demo" -c user.name=Demo -c user.email=demo@example.invalid commit -qm '演示基线' --allow-empty
+  "$SDD" --cwd "$demo" --json status
+  "$SDD" --cwd "$demo" --json init
+  "$SDD" --cwd "$demo" --json spec --change shipping -- '满 100 元免运费，否则收 10 元，拒绝负数。'
+  "$SDD" --cwd "$demo" --json spec --change shipping
+)
 ```
 
-## `sdd status`
+第一次查询应为 `NOT_INITIALIZED`，后两次规格调用都应返回 `SPEC_WAITING_AGENT` 和同一需求的行动。没有 Agent 回传结果时，程序会停在这里。完整实施、真实红绿测试和归档复现见[插件回归说明](usability.md)。Windows 包内程序名为 `sdd.exe`。
 
-只读查看活动任务。可用 `--change` 查看一个已归档或活动 change。多个活动任务且未指定时，状态为 `MULTIPLE_CHANGES`，data 中包含候选，不返回猜测的 next。
+## 工具操作与程序调用
 
-文本模式完整显示候选标题、标识和阶段；指定目标时显示任务完成进度，不因底层状态 JSON 过长而隐藏列表。等待中的 `next` 指向重新获取行动的命令，例如 `sdd plan --change <id>`，而非提交空的占位 JSON。
+插件只向极简模式提供一个 `sdd` 工具。每次操作先读取状态，再按阶段选择参数，使用当前本地会话项目的绝对路径作为 `--cwd`，请求 `--json`，不执行输出中的命令文本。已有目标用 `--change` 指定；需要选择且目标不唯一时，展示标题和阶段，请用户确认，不能按时间猜测。新建独立需求不需要先选旧任务。
 
-修订等待期间标题采用最新输入；显式查看已归档任务仍会显示业务标题。JSON 中 `selectedChange` 保存所选任务摘要；质量阶段还携带 `report`，文本模式显示具体问题和任务进度。
+| `action` | 其他工具参数 | 内部调用与停止条件 |
+| --- | --- | --- |
+| `status` | 可选 `changeId` | `status`，只读；无状态也不初始化。 |
+| `start` | `requirement` | 首次按需 `init`，再以 `spec` 和非空需求创建新任务。 |
+| `revise` | `changeId`、`requirement` | `change` 更新需求，重新生成并审查统一规格。 |
+| `next` | 可选 `changeId` | 根据状态恢复或推进 `spec`、`change`、`plan`、`build next` 或 `verify`。质量就绪或阻断时不自动归档或续修。 |
+| `submit` | `changeId`、`replyTo`、`result` | 核对当前行动后，回传阶段、审查、任务或修复结果。 |
+| `retry` | `changeId`、`authorization` | 仅在 `QUALITY_BLOCKED` 且用户明确授权额外修复后使用。插件要求附授权原话，再调用 `verify --continue`，不与结果回传合并。 |
+| `recheck` | `changeId` | 仅在 `QUALITY_READY` 重新 `verify`，不归档。 |
+| `archive` | `changeId` | 仅在 `QUALITY_READY` 单独 `archive`，复核任务、Git 指纹和审查绑定，不提交业务变更。 |
 
-多任务冲突直接给出带标题、阶段和标识的候选；选错阶段时，恢复命令保留 `--change`，避免用户再次落入多任务选择。输入不存在的标识会提示运行 `sdd status` 查看候选。状态和错误码保持机器可读，错误原因使用中文描述。
+- `init` 只维护项目状态和索引。开发调试时可以指定 `--structurePolicy user-defined`（遵循用户指定结构）或 `--structurePolicy free-design`（允许自行设计，优先已有约定）；空项目不必先指定结构。
+- 新需求文本最长 32768 个 Unicode 字符。恢复 `spec` 或 `change` 时不传新需求；在计划等待中也支持修订，等待修订时再次提供新输入会更新当前要求。新规格审查通过后，旧计划和派生证据失效。
+- 业务调查、编辑和验证遵守行动中的工作区及文件范围。若有 `workspace.worktreePath`，在该工作树操作业务文件，插件仍从原项目读写控制状态。只读会话只允许查询。用户只要求规格、计划或验证时，到对应结果即停；仅验证时收到修复行动也不能擅自修改。
 
-```bash
-sdd status --json
-sdd status --change <id> --json
+## 结果与恢复
+
+程序返回 `state`、`changeId`、`actionRequired`、`data`、警告或错误等结构，进程退出码与 `exitCode` 一致。质量阻断或审查未完成也可能返回非零退出码，仍需保留相应报告和待处理行动。程序的 `--timeout` 以秒为单位，控制锁等待和子进程执行。插件另设单次调用 60 秒超时和 16 MiB 输出缓冲上限，首次初始化传入 `--timeout 45`。
+
+插件提取当前行动并生成 `replyTo`。警告和错误只保留 `code` 和 `message`，不向 Agent 转发 `next` 中的终端命令。Agent 按行动的 `contextPack` 和完整 `resultSchema` 工作，提交**结果对象**，不是 JSON 字符串或文件路径。
+
+1. 插件重新取得当前行动并比较 `replyTo`，即使阶段相同也不能提交已被修订替换的旧结果。失配后用 `next` 恢复，按最新行动重新核对。
+2. 对规格、修订、计划、审查、修复，使用派发行动的原命令；对实施任务，使用 `build complete` 并通过 `--task` 绑定实际任务。统一传 `--result-json -`，从标准输入读取非空 UTF-8 JSON，最多 4 MiB。程序也支持内联 JSON，插件不把结果拼进命令行。
+3. 回传后若有新行动，在授权内继续。审查按 `reviewId`、`targetHash` 和目标版本绑定；只有当前候选通过审查才能正式落盘或进入质量就绪。修复按 `fixId` 绑定，必须复跑要求的验证。错误时先查看状态和原因，不重放过期结果或手改状态。
+
+插件的行动摘要用于拦截误交，不替代 Core 对 [Schema](schemas.md)、Git 差异和[状态转换](state-machine.md)的校验。遇到旧状态版本，拒绝读取且不覆盖。保留原目录，在不含旧 `.sdd/` 的独立业务源码副本中重新提出需求。
+
+## 计划与验证证据
+
+计划要完整覆盖规格中的需求和场景，任务依赖无环。`allowedFiles` 给出允许文件，`expectedNewFiles` 声明预计新增项，`forbiddenFiles` 可以是空数组；`testSeam` 指向允许范围内的具体测试文件。每个验证入口分开声明程序和参数，例如：
+
+```json
+{"command":"python3","args":["-m","unittest","-v"],"expected":"运费边界与负数测试通过。"}
 ```
 
-## `sdd spec <需求>`
+目前允许的本地质量检查入口如下，可带参数：
 
-创建新 change 并返回统一规格阶段行动。需求最长 32768 个 Unicode 字符；可用全局 `--change` 指定新 ID。宿主先复用已有回答，按主题持续多轮澄清关键歧义：每轮优先一题、最多三题，不限制总轮数；真实取舍提供可比选项，事实细节允许开放回答。目标、范围、可执行验收、重要边界和关键方案明确后才回传，不以题数作为结束条件，也不重复追问已知信息。Core 只生成一个同时包含可验收需求、场景和技术设计的 `spec.md`。
+- `cargo test`、`cargo check`、`cargo build`、`cargo clippy`、`cargo fmt`；
+- `npm test`，或 `npm run` 后接 `test`、`lint`、`typecheck`、`build` 之一；
+- `mvn` 的 `test` 或 `verify`，可附带 `clean`；
+- `python` 或 `python3` 的 `-m unittest`、`-m pytest`，以及 `pytest`；
+- `node --test`。
 
-```bash
-sdd spec "实现订单取消功能" --json
-sdd spec --change order-cancel --result-json '<SpecPhaseResult JSON>' --json
-```
+Maven 选项可以在质量目标前后。例如 `mvn -B -q -s settings.xml clean verify` 中，`-s` 消费下一项，不是生命周期目标。`-f`、`-pl`、`-P`、`-D` 等按各自规则解析，支持独立值、短选项附值或长选项 `=值`。`--color` 可省略值，带值只接受 `auto`、`always` 或 `never`。拒绝 `install`、`deploy`、额外插件目标、未知选项、缺失参数、`-fn` / `--fail-never` 和 `-Bq` 组合。
 
-每个新需求都创建独立 workflow，因此已有活动任务不会阻止新建。规格结果通过结构校验后先等待 `AGENT_REVIEW_EXECUTION`；审查 READY 后才写入唯一 `spec.md`，审查仍使用本命令的 `--result-json` 回传。
+提交任务结果时，`taskId` 对应当前任务，`filesChanged` 与派发基线后的实际 Git 变化一致。`verification` 覆盖全部计划命令，不重不漏，逐项匹配程序和参数，不能把两个参数合成一个字符串。TDD 的 `evidence` 同时保留预期失败（`passed: false`、`expectedFailure: true`）及最终通过证据。额外执行的 `git diff --check` 可写入反馈，不冒充计划命令。规则拒绝 shell 拼接和发布入口，但不能证明构建脚本安全或测试确实执行，见[安全边界](security.md)。
 
-不带需求文本的 `sdd spec --change <id> --json` 恢复等待中的规格行动，不创建新变更。
+## 项目级诊断
 
-## `sdd change <新需求>`
-
-修订目标 change。多个活动任务时必须 `--change`；修订开始后重新生成同时包含技术设计的规格候选，候选审查 READY 后才更新唯一 `spec.md`，完成时作废所有派生制品。
-
-计划等待中也可发起修订。等待修订结果期间再次传入非空新需求时更新输入；不传需求则恢复已有修订行动。行动携带修订前规格，供宿主保留仍有效的需求、场景和设计。
-
-```bash
-sdd change "订单取消需要记录操作者" --change order-cancel --json
-sdd change --change order-cancel --result-json '<SpecPhaseResult JSON>' --json
-```
-
-## `sdd plan`
-
-从含技术设计的统一规格生成纵向任务计划。Core 校验任务 ID、文件范围、依赖无环、验证命令安全，以及规格需求/场景的精确完整覆盖。
-
-行动的 `resultSchema` 包含完整任务定义，无需宿主读取源码补全字段。计划结果版本为 4.0.0，并按 Schema 必填 `collaboration` 记录 `topology`、`lead`、`contributions` 和 `limitations`；`testSeam` 必须是允许范围内的具体文件路径；`forbiddenFiles` 无额外禁止项时允许 `[]`。
-
-验证声明使用独立程序名与参数，例如 `{"command":"python3","args":["-m","unittest","-v"],"expected":"测试通过"}`。支持 Cargo 的 test/check/build/clippy/fmt、npm test 或 run test/lint/typecheck/build、Maven test/verify、Python unittest/pytest、pytest 和 node --test，均可携带参数。不接受 shell 拼接与发布命令。
-
-Maven 选项可以位于质量生命周期前后，例如 `{"command":"mvn","args":["-B","-q","-s","settings.xml","clean","verify"],"expected":"测试与检查通过"}`。`-s`、`-f`、`-pl`、`-P`、`-D` 等选项按各自的参数消费规则解析，支持独立值、短选项附值和长选项 `=值`。`--color` 可省略值，有值时仅接受 `auto`、`always` 或 `never`。必须包含 `test` 或 `verify`；可附带 `clean`，拒绝 `install`、`deploy`、额外插件目标、未知选项、缺失参数，以及隐藏失败的 `--fail-never`。`-Bq` 等组合不会合并成两个布尔选项，仍须按 Maven 实际语义拒绝。规则依据 [Maven CLI 选项说明](https://maven.apache.org/ref/3.9.16/maven-embedder/cli.html)。门禁只检查声明的入口，宿主仍须确认实际执行了测试及其结果。
-
-```bash
-sdd plan --change <id> --json
-sdd plan --change <id> --result-json '<PlanPhaseResult JSON>' --json
-```
-
-## `sdd build next|complete`
-
-```bash
-sdd build next --change <id> --json
-sdd build complete \
-  --change <id> \
-  --task TASK-001 \
-  --result-json '<TaskExecutionResult JSON>' \
-  --json
-```
-
-`next` 返回 `AGENT_TASK_EXECUTION`。`complete` 要求 taskId 匹配 pending 任务、filesChanged 与 Git 事实一致、文件在计划范围内、全部 verification 不重不漏。TDD 任务完成时必须同时包含 expectedFailure=true 的失败证据和最终通过证据。
-
-任务行动包含完整 `resultSchema`。TaskExecutionResult 还必须按 Schema 记录本次协作的 `topology`、`lead`、`contributions` 和 `limitations`；验证结果的程序名和参数数组必须逐项匹配计划，不能仅靠拼接后的命令字符串相同。宿主必须真正执行命令并保留输出。`tasks.md` 是计划定义，实时进度以 `sdd status` 为准。
-
-## `sdd verify`
-
-统一执行可追溯性、任务证据、Git 范围、敏感信息和依赖计划检查。
-
-```bash
-sdd verify --change <id> --json
-sdd verify --change <id> --result-json '<FixResult JSON>' --json
-sdd verify --change <id> --continue --json
-```
-
-确定性检查通过后可能返回 `AGENT_REVIEW_EXECUTION`，审查目标为当前质量报告，宿主按原命令 `--result-json` 回传 READY/NOT_READY。审查结果必须声明 `independent`、`self` 或 `self_fallback`，可选回传与 spec `reviewPolicy` 相同的七类 `riskFactors`，并核对 Core 下发的版本/哈希绑定。发现新风险时 Core 原子追加风险、生成新 targetHash，并要求同一 reviewer 重新独立审查；旧审查记录保留为历史，当前 candidate 按新风险重新判断，产品通过后才进入架构审查，不能复用旧 self/self_fallback。QUALITY targetHash 绑定确定性报告（排除 Core 生成的语义附录）以及 spec、plan、tasks、fixes、workspace。不完整审查只能由 independent 重派一次，第二次仍不完整以退出码 8 阻断并保留行动；完整结果不可覆盖，重复提交相同结果由原命令幂等恢复。首次质量失败返回带 `userAuthorized` 和完整 materialized `resultSchema` 的 `AGENT_FIX_EXECUTION`，并消耗一轮修复预算。修复后自动重新评估；仍失败进入 `QUALITY_BLOCKED`。普通 `sdd verify` 在 `QUALITY_BLOCKED` 保持阻断；即使用户手动修复，也必须先获得明确授权并用 `sdd verify --continue` 重新进入修复验证链，不能用普通 verify 直接开启新自动修复，且 `--continue` 不能与 `--result-json` 同时使用。
-
-首次修复行动的 `data.report` 和被阻断后的状态都提供质量报告。Fix action 的 `userAuthorized` 表示是否有用户授权额外轮次；其完整 materialized `resultSchema` 随行动下发，宿主不需要猜测或拼装字段。FixResult 必须按 Schema 记录本次协作的 `topology`、`lead`、`contributions` 和 `limitations`。普通文本显示具体问题及关联文件；自动修复预算耗尽后明确要求用户选择手动修复并授权 `--continue`，或保持阻断。手动修复本身不会让普通 `sdd verify` 直接重入修复验证链，`--continue` 也不代表默认授权。
-
-## `sdd archive`
-
-仅允许 `QUALITY_READY`。归档前重新核对 Git 指纹、审查目标的版本/哈希绑定和任务完成状态，生成单一 `archive.md`。
-
-```bash
-sdd archive --change <id> --json
-```
-
-## `sdd codebase`
-
-```bash
-sdd codebase status --json
-sdd codebase doctor --json
-sdd codebase index --json
-sdd codebase query "OrderService 取消订单调用链" --intent impact --json
-sdd codebase rebuild --json
-```
-
-`codebase` 是项目级命令，不选择 change。`query` 必须带非空查询；`intent` 只对 query 有效。
-
-文本模式直接显示提供者的可用状态、降级原因以及查询正文，不倾倒内部 JSON，也不因 JSON 超过 512 字符而隐藏结果。文件扫描本身的数量上限及其提示仍保留；`--json` 继续返回完整结构化结果。
-
-## 已删除命令
-
-当前版本删除 `sdd new`、`sdd design`、`sdd auto` 和 `sdd review`，也删除 `--answers`、`--non-interactive` 与计划依赖的 CLI 注入参数。旧命令不会作为兼容别名保留。
+`codebase` 是随包程序的内部诊断入口，不是额外的 DSH 工具，不绑定 `--change`。`status` / `doctor` 查看提供方和降级原因；`index` / `rebuild` 在初始化后持久化索引；`query` 需要查询词，只有它接受 `--intent`。CodeGraph 缺失时仍可依据真实源码继续，不得把索引线索当作已核实的事实。各层职责见[架构](architecture.md)。

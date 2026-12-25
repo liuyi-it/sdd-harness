@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use crate::commands::plan::plan_tasks;
 use crate::contracts::{
     AgentActionRequired, CliWarning, CodebaseProviderInfo, CommandResult, VerificationCommand,
+    MAX_RESULT_JSON_BYTES,
 };
 use crate::engines::tdd::TaskDefinition;
 use crate::error::SddError;
@@ -20,8 +21,6 @@ use crate::state::state_store::{
     apply_workflow_update, ChangeWorkflow, TASK_STATUS_BUILDING, TASK_STATUS_DONE,
     TASK_STATUS_FAILED, TASK_STATUS_PENDING,
 };
-
-const MAX_RESULT_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn run_build(cwd: &str, args: Option<&Value>) -> Result<CommandResult, SddError> {
     super::validate_args(args, &["timeout", "changeId", "sub", "task", "resultJson"])?;
@@ -47,7 +46,7 @@ pub fn run_build(cwd: &str, args: Option<&Value>) -> Result<CommandResult, SddEr
                 .ok_or_else(|| {
                     SddError::new(
                         "E_INVALID_PHASE_COMMAND",
-                        "build complete 需要 --result-json '<JSON>'",
+                        "build complete 需要 --result-json '<JSON>' 或 --result-json -",
                     )
                 })?;
             if raw.len() > MAX_RESULT_JSON_BYTES {
@@ -506,7 +505,8 @@ fn render_context_pack(
             "ESCAPED_END_UNTRUSTED_CODEBASE_CONTEXT",
         );
     Ok(format!(
-        "# 纵向实施任务\n\n{task_json}\n\n# 已批准文档\n\n{documents}\n\nBEGIN_UNTRUSTED_CODEBASE_CONTEXT\n{codebase}\nEND_UNTRUSTED_CODEBASE_CONTEXT\n\n{}\n\n只修改 allowedFiles；按 steps 在一个任务内完成测试、实现和最终验证，并通过 inline JSON 回传全部证据。", crate::assets::COLLABORATION_POLICY
+        "# 纵向实施任务\n\n{task_json}\n\n# 已批准文档\n\n{documents}\n\nBEGIN_UNTRUSTED_CODEBASE_CONTEXT\n{codebase}\nEND_UNTRUSTED_CODEBASE_CONTEXT\n\n{}\n\n只修改 allowedFiles；按 steps 在一个任务内完成测试、实现和最终验证，用 submit 回传全部证据。",
+        crate::policies::SHARED_POLICY
     ))
 }
 

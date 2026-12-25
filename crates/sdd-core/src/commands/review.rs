@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::contracts::{AgentActionRequired, CliWarning, CommandResult};
+use crate::contracts::{AgentActionRequired, CliWarning, CommandResult, MAX_RESULT_JSON_BYTES};
 use crate::error::SddError;
 use crate::git::GitInspector;
 use crate::state::state_store::{apply_workflow_update, ChangeWorkflow};
@@ -408,13 +408,18 @@ pub(crate) fn action(
         json!({"spec":change["spec"],"plan":change["plan"],"verification":runtime.runs[&workflow.run_id],"qualityReport":change.pointer("/reports/quality")})
     };
     let open = open_findings(&records(change)?, &record.target, &record.reviewer);
-    let role = crate::assets::role_reference(&record.reviewer).expect("审查角色必须内嵌");
     let material = serde_json::to_string_pretty(&snapshot)
         .expect("快照可序列化")
         .replace(
             "END_UNTRUSTED_REVIEW_TARGET",
             "ESCAPED_END_UNTRUSTED_REVIEW_TARGET",
         );
+    let context_pack = format!(
+        "{}\n\n## 本次只读审查：{}\n\nBEGIN_UNTRUSTED_REVIEW_TARGET\n{material}\nEND_UNTRUSTED_REVIEW_TARGET\n\n## 必须复核的发现\n{}\n\n核对当前真实源码及验证输出。通过 resultSchema 回传观察，不代替用户接受问题，不自行修改成果。Core 校验绑定，不能证明派发、用户确认或测试真实性。",
+        crate::policies::SHARED_POLICY,
+        record.reviewer,
+        serde_json::to_string_pretty(&open).expect("发现可序列化"),
+    );
     let command = source_command(workflow, &record.target);
     let blocked = record.incomplete_attempts == 2
         && record
@@ -422,11 +427,34 @@ pub(crate) fn action(
             .as_ref()
             .is_some_and(|result| result.incomplete);
     Ok(CommandResult {
-        ok: !blocked, state: workflow.phase.clone(), exit_code: if blocked { 8 } else { 0 }, change_id: Some(change_id.to_string()), next: Some(format!("sdd {command} --change {change_id} --result-json '<JSON>'")),
-        data: Some(json!({"findings":open})), rendered: None, warnings: None, error: blocked.then(|| SddError::new("E_QUALITY_FAILED", "独立审查两次未完整返回，请恢复保留的审查行动").to_command_error()),
-        action_required: Some(AgentActionRequired::AgentReviewExecution { review_id: record.id, change_id: change_id.to_string(), target: record.target, target_hash: record.target_hash, reviewer: record.reviewer, independent_required: record.independent_required,
-            context_pack: format!("{}\n\n{role}\n\n{}\n\nBEGIN_UNTRUSTED_REVIEW_TARGET\n{material}\nEND_UNTRUSTED_REVIEW_TARGET\n\n## 必须复核的发现\n{}\n\n核对当前真实源码及验证输出。通过 resultSchema 回传观察，不代替用户接受问题，不自行修改成果。Core 校验绑定，不能证明派发、用户确认或测试真实性。",crate::assets::COLLABORATION_POLICY,crate::assets::WORKSPACE_POLICY,serde_json::to_string_pretty(&open).expect("发现可序列化")),
-            result_schema: crate::schema::schema_value("review-result")?.clone(), result_transport: "inline-json".to_string() }),
+        ok: !blocked,
+        state: workflow.phase.clone(),
+        exit_code: if blocked { 8 } else { 0 },
+        change_id: Some(change_id.to_string()),
+        next: Some(format!(
+            "sdd {command} --change {change_id} --result-json '<JSON>'"
+        )),
+        data: Some(json!({"findings": open})),
+        rendered: None,
+        warnings: None,
+        error: blocked.then(|| {
+            SddError::new(
+                "E_QUALITY_FAILED",
+                "独立审查两次未完整返回，请恢复保留的审查行动",
+            )
+            .to_command_error()
+        }),
+        action_required: Some(AgentActionRequired::AgentReviewExecution {
+            review_id: record.id,
+            change_id: change_id.to_string(),
+            target: record.target,
+            target_hash: record.target_hash,
+            reviewer: record.reviewer,
+            independent_required: record.independent_required,
+            context_pack,
+            result_schema: crate::schema::schema_value("review-result")?.clone(),
+            result_transport: "inline-json".to_string(),
+        }),
     })
 }
 
@@ -448,7 +476,7 @@ pub(crate) fn complete(
     change_id: &str,
     raw: &str,
 ) -> Result<Completion, SddError> {
-    if raw.len() > 4 * 1024 * 1024 {
+    if raw.len() > MAX_RESULT_JSON_BYTES {
         return Err(SddError::new("E_QUALITY_FAILED", "审查结果超过大小上限"));
     }
     let value: Value = serde_json::from_str(raw)

@@ -4,34 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 当前 SDD 可原生接入的宿主 Agent。
-///
-/// 该类型是 CLI 注入的 `hostAdapter` 与资产层之间唯一的边界，避免在各层散落
-/// 字符串字面量和不一致的可选值。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HostAdapter {
-    Codex,
-    Omp,
-}
-
-impl HostAdapter {
-    pub const DEFAULT: Self = Self::Codex;
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Codex => "codex",
-            Self::Omp => "omp",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "codex" => Some(Self::Codex),
-            "omp" => Some(Self::Omp),
-            _ => None,
-        }
-    }
-}
+/// 宿主回传单个阶段、任务、审查或修复结果时的 UTF-8 字节上限。
+pub const MAX_RESULT_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 /// 当前工作流会真实持久化的阶段枚举。
 pub const PHASES: [&str; 15] = [

@@ -1,23 +1,31 @@
-//! sdd CLI 入口 — 参数解析、命令路由、输出格式化。
+//! DSH 极简模式插件随包程序 — 参数解析、命令路由、输出格式化。
 //!
 //! 参数与输出遵循当前 Core 契约：
 //! - 全局参数：--json/--cwd/--change/--timeout
 //! - 命令：init/status/spec/change/plan/build/verify/archive/codebase
 //! - 进程退出码必须等于 CommandResult.exitCode
 
+use std::io::Read;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use sdd_core::commands::status::phase_label;
-use sdd_core::contracts::{CommandRequest, CommandResult, HostAdapter};
+use sdd_core::contracts::{CommandRequest, CommandResult, MAX_RESULT_JSON_BYTES};
 use sdd_core::error::SddError;
 
 const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Parser)]
-#[command(name = "sdd", version = PKG_VERSION, about = "面向 AI Coding Agent 的规格驱动开发（SDD）工程支架", disable_help_subcommand = true)]
 #[command(
-    after_help = "快速开始：\n  在业务项目中运行 sdd init，再在 Codex 或 OMP 中描述要完成的需求。\n  例如：请实现订单导出，并完成测试和验证。\n  已有任务用 sdd status 查看进度，多个任务用 --change <标识> 选择。\n\n终端示例：sdd spec \"增加订单导出功能\"\nCLI 不会自行启动 AI；阶段结果由宿主 Agent 提交，用户无需手写 JSON。"
+    name = "sdd",
+    version = PKG_VERSION,
+    about = "DSH 极简模式的规格驱动开发（SDD）插件随包程序",
+    disable_help_subcommand = true,
+    after_help = "快速开始：
+  在 DSH 极简模式中打开本地项目，直接描述需求，例如：请实现订单导出，并完成测试和验证。
+  首次开始需求时，插件自动运行 sdd init；只查看进度不会初始化项目。
+
+CLI 不会自行启动 AI；阶段结果由插件回传，无需手写 JSON。"
 )]
 struct Cli {
     /// 全局参数（任何命令前均可指定）
@@ -44,16 +52,20 @@ struct GlobalArgs {
     timeout: Option<f64>,
 }
 
+#[derive(Args)]
+struct ResultArgs {
+    /// 插件回传的结果 JSON；传 - 从标准输入读取 UTF-8 文本（最多 4 MiB）
+    #[arg(long = "result-json", value_name = "JSON")]
+    result_json: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum Command {
-    /// 初始化项目并安装宿主 Agent 技能
+    /// 初始化项目状态和代码索引
     Init {
         /// 空项目目录结构策略
         #[arg(long = "structurePolicy", value_parser = ["free-design", "user-defined"])]
         structure_policy: Option<String>,
-        /// 宿主适配器（仅供宿主 Agent 内部传入，终端隐藏）
-        #[arg(long = "host-adapter", hide = true)]
-        host_adapter: Option<String>,
     },
     /// 显示当前 SDD 状态
     Status,
@@ -61,24 +73,18 @@ enum Command {
     Spec {
         /// 需求文本（可多个词）
         requirement: Vec<String>,
-        /// 宿主 Agent 回传的统一规格 JSON
-        #[arg(long = "result-json")]
-        result_json: Option<String>,
+        #[command(flatten)]
+        result: ResultArgs,
     },
     /// 修订已有变更并重新生成统一规格
     Change {
         /// 新需求文本（可多个词）
         requirement: Vec<String>,
-        /// 宿主 Agent 回传的统一规格 JSON
-        #[arg(long = "result-json")]
-        result_json: Option<String>,
+        #[command(flatten)]
+        result: ResultArgs,
     },
     /// 生成实施计划
-    Plan {
-        /// 宿主 Agent 回传的结构化计划 JSON
-        #[arg(long = "result-json")]
-        result_json: Option<String>,
-    },
+    Plan(ResultArgs),
     /// 构建（build next / build complete）
     Build {
         /// 子命令：next 或 complete
@@ -87,18 +93,16 @@ enum Command {
         /// complete 时的任务 ID（如 TASK-001）
         #[arg(long)]
         task: Option<String>,
-        /// complete 时内联提交的 TaskExecutionResult JSON
-        #[arg(long = "result-json")]
-        result_json: Option<String>,
+        #[command(flatten)]
+        result: ResultArgs,
     },
     /// 验证
     Verify {
         /// 用户明确授权质量阻断后的下一轮修复
         #[arg(long = "continue", default_value_t = false)]
         continue_fix: bool,
-        /// 宿主 Agent 回传的结构化修复结果 JSON
-        #[arg(long = "result-json")]
-        result_json: Option<String>,
+        #[command(flatten)]
+        result: ResultArgs,
     },
     /// 归档
     Archive,
@@ -137,10 +141,6 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let init_adapter = match resolve_init_adapter(&cli) {
-        Ok(adapter) => adapter,
-        Err(error) => return render_error_and_exit(&error, cli.global.json, "FAILED"),
-    };
     let cwd = match &cli.global.cwd {
         Some(cwd) => cwd.clone(),
         None => match std::env::current_dir() {
@@ -161,7 +161,7 @@ fn main() -> ExitCode {
             }
         },
     };
-    let (command, args) = match build_request(&cli, init_adapter.as_deref()) {
+    let (command, args) = match build_request(&cli.global, cli.command) {
         Ok(request) => request,
         Err(error) => return render_error_and_exit(&error, cli.global.json, "FAILED"),
     };
@@ -182,22 +182,6 @@ fn main() -> ExitCode {
             Err(state_error) => render_error_and_exit(&state_error, cli.global.json, "FAILED"),
         },
     }
-}
-
-/// `sdd init` 默认生成 Codex 原生资产；其他宿主通过隐藏选项自行标记。
-fn resolve_init_adapter(cli: &Cli) -> Result<Option<String>, SddError> {
-    let Command::Init { host_adapter, .. } = &cli.command else {
-        return Ok(None);
-    };
-    if let Some(adapter) = host_adapter {
-        return validate_adapter(adapter).map(|adapter| Some(adapter.as_str().to_string()));
-    }
-    Ok(Some(HostAdapter::DEFAULT.as_str().to_string()))
-}
-
-fn validate_adapter(adapter: &str) -> Result<HostAdapter, SddError> {
-    HostAdapter::parse(adapter)
-        .ok_or_else(|| SddError::new("E_INVALID_PHASE_COMMAND", "宿主 Agent 仅支持 Codex 或 OMP"))
 }
 
 fn render_error_and_exit(error: &SddError, json: bool, state: &str) -> ExitCode {
@@ -250,7 +234,10 @@ fn render_text(result: &CommandResult) -> String {
                 };
                 lines.push(format!("等待 Agent 审查{subject}。"));
                 if *independent_required {
-                    lines.push("当前风险需要独立审查；宿主能力不足时须明确说明降级。".into());
+                    lines.push(
+                        "当前风险需要独立审查；如无法独立审查，仅在策略允许时改为自审并说明原因。"
+                            .into(),
+                    );
                 }
                 if !result.ok {
                     lines.push("审查未完整返回，当前行动已保留，需恢复审查后才能继续。".into());
@@ -290,7 +277,7 @@ fn render_text(result: &CommandResult) -> String {
         if let Some(change_id) = &result.change_id {
             lines.push(format!("变更：{change_id}"));
         }
-        lines.push("请在 Codex 或 OMP 中继续此需求；终端命令不会自行启动 AI。宿主使用 --json 读取完整行动和结果格式。".to_string());
+        lines.push("请在 DSH 极简模式中继续此需求；终端命令不会自行启动 AI。".to_string());
         return lines.join("\n");
     }
     if let Some(error) = &result.error {
@@ -321,12 +308,7 @@ fn render_text(result: &CommandResult) -> String {
     }
     if let Some(warnings) = &result.warnings {
         for warning in warnings {
-            if warning.code == "W_ADAPTER_FILE" {
-                lines.push(format!(
-                    "已安装：{}",
-                    warning.message.trim_start_matches("写入：")
-                ));
-            } else if warning.code == "W_EMPTY_PROJECT" {
+            if warning.code == "W_EMPTY_PROJECT" {
                 lines.push(format!("提示：{}", warning.message));
             } else {
                 lines.push(format!("警告：{}", warning.message));
@@ -521,36 +503,65 @@ fn render_text_error(error: &SddError) -> String {
     }
 }
 
+impl ResultArgs {
+    fn apply(self, args: &mut serde_json::Map<String, serde_json::Value>) -> Result<(), SddError> {
+        if let Some(input) = self.result_json {
+            let raw = if input == "-" {
+                read_result_stdin()?
+            } else {
+                input
+            };
+            args.insert("resultJson".into(), serde_json::Value::String(raw));
+        }
+        Ok(())
+    }
+}
+
+/// 在进入 Core 和取得项目锁前读完管道。多读一个字节以识别超限，不截断提交。
+fn read_result_stdin() -> Result<String, SddError> {
+    let invalid = |message: &str| SddError::new("E_INVALID_PHASE_COMMAND", message);
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(MAX_RESULT_JSON_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| invalid(&format!("读取 --result-json 标准输入失败：{error}")))?;
+    if bytes.len() > MAX_RESULT_JSON_BYTES {
+        return Err(invalid(&format!(
+            "--result-json 标准输入超过 {MAX_RESULT_JSON_BYTES} 字节上限"
+        )));
+    }
+    let raw =
+        String::from_utf8(bytes).map_err(|_| invalid("--result-json 标准输入必须是 UTF-8"))?;
+    if raw.trim().is_empty() {
+        return Err(invalid("--result-json 标准输入不能为空"));
+    }
+    Ok(raw)
+}
+
 /// 把 CLI 参数结构转换为 Core 的 args JSON。
 fn build_request(
-    cli: &Cli,
-    init_adapter: Option<&str>,
+    global: &GlobalArgs,
+    command: Command,
 ) -> Result<(&'static str, serde_json::Value), SddError> {
     let mut args = serde_json::Map::new();
-    let g = &cli.global;
-    if let Some(change) = &g.change {
+    if let Some(change) = &global.change {
         args.insert("changeId".into(), serde_json::json!(change));
     }
-    if let Some(timeout) = g.timeout {
+    if let Some(timeout) = global.timeout {
         args.insert("timeout".into(), serde_json::json!(timeout));
     }
-    let command: &'static str = match &cli.command {
-        Command::Init {
-            structure_policy,
-            host_adapter: _,
-        } => {
+    let command = match command {
+        Command::Init { structure_policy } => {
             if let Some(policy) = structure_policy {
                 args.insert("structurePolicy".into(), serde_json::json!(policy));
-            }
-            if let Some(adapter) = init_adapter {
-                args.insert("hostAdapter".into(), serde_json::json!(adapter));
             }
             "init"
         }
         Command::Status => "status",
         Command::Spec {
             requirement,
-            result_json,
+            result,
         } => {
             if !requirement.is_empty() {
                 args.insert(
@@ -558,14 +569,12 @@ fn build_request(
                     serde_json::json!(requirement.join(" ")),
                 );
             }
-            if let Some(result_json) = result_json {
-                args.insert("resultJson".into(), serde_json::json!(result_json));
-            }
+            result.apply(&mut args)?;
             "spec"
         }
         Command::Change {
             requirement,
-            result_json,
+            result,
         } => {
             if !requirement.is_empty() {
                 args.insert(
@@ -573,43 +582,31 @@ fn build_request(
                     serde_json::json!(requirement.join(" ")),
                 );
             }
-            if let Some(result_json) = result_json {
-                args.insert("resultJson".into(), serde_json::json!(result_json));
-            }
+            result.apply(&mut args)?;
             "change"
         }
-        Command::Plan { result_json } => {
-            if let Some(result_json) = result_json {
-                args.insert("resultJson".into(), serde_json::json!(result_json));
-            }
+        Command::Plan(result) => {
+            result.apply(&mut args)?;
             "plan"
         }
-        Command::Build {
-            sub,
-            task,
-            result_json,
-        } => {
+        Command::Build { sub, task, result } => {
             if let Some(sub) = sub {
                 args.insert("sub".into(), serde_json::json!(sub));
             }
             if let Some(task) = task {
                 args.insert("task".into(), serde_json::json!(task));
             }
-            if let Some(result_json) = result_json {
-                args.insert("resultJson".into(), serde_json::json!(result_json));
-            }
+            result.apply(&mut args)?;
             "build"
         }
         Command::Verify {
             continue_fix,
-            result_json,
+            result,
         } => {
-            if *continue_fix {
+            if continue_fix {
                 args.insert("continue".into(), serde_json::json!(true));
             }
-            if let Some(result_json) = result_json {
-                args.insert("resultJson".into(), serde_json::json!(result_json));
-            }
+            result.apply(&mut args)?;
             "verify"
         }
         Command::Archive => "archive",

@@ -3,7 +3,8 @@ name = "sdd-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "SDD 状态机与质量门禁执行层"
+publish = false
+description = "DSH 规格驱动开发插件的状态机与质量门禁"
 
 [dependencies]
 regex = { workspace = true }
